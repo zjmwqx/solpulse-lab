@@ -3,6 +3,8 @@ import {
   Connection,
   LAMPORTS_PER_SOL,
   PublicKey,
+  SolanaJSONRPCError,
+  SolanaJSONRPCErrorCode,
   type ParsedTransactionWithMeta,
   type PartiallyDecodedInstruction,
   type TokenBalance,
@@ -196,9 +198,33 @@ export class SolanaClient {
     try {
       return { value: await read(), provenance: stamp('live', true) };
     } catch (error) {
-      const rateLimited = error instanceof Error && /429|too many requests/i.test(error.message);
-      return { value: null, provenance: stamp(rateLimited ? 'rate_limited' : 'offline', false) };
+      const rateLimited = (error instanceof SolanaJSONRPCError && error.code === 429)
+        || (error instanceof Error && /429|too many requests/i.test(error.message));
+      let status: Provenance['status'] = rateLimited ? 'rate_limited' : 'offline';
+      if (error instanceof SolanaJSONRPCError && error.code === SolanaJSONRPCErrorCode.JSON_RPC_SERVER_ERROR_UNSUPPORTED_TRANSACTION_VERSION) {
+        status = 'unsupported';
+      } else if ((method === 'getTransaction' || method === 'getTransaction (batch)')
+        && error instanceof Error && error.name === 'StructError') {
+        status = 'key' in error && error.key === 'version' ? 'unsupported' : 'invalid';
+      }
+      return { value: null, provenance: stamp(status, false), error };
     }
+  }
+
+  private async readTransactions(signatures: string[]) {
+    if (!signatures.length) return [];
+    const config = { maxSupportedTransactionVersion: 1, commitment: 'confirmed' } as const;
+    const batch = await this.read('getTransaction (batch)', () => this.connection.getParsedTransactions(signatures, config));
+    if (signatures.length === 1 || !['unsupported', 'invalid'].includes(batch.provenance.status)) return [batch];
+
+    // The SDK discards readable siblings when one batch member fails validation.
+    const recovered = [];
+    for (const signature of signatures) {
+      const item = await this.read('getTransaction', async () => [await this.connection.getParsedTransaction(signature, config)]);
+      recovered.push(item);
+      if (['offline', 'rate_limited'].includes(item.provenance.status) && !(item.error instanceof SolanaJSONRPCError)) break;
+    }
+    return recovered;
   }
 
   async getStatus(): Promise<DataResult<{ status: 'ok' | 'unavailable'; slot: number | null }>> {
@@ -249,12 +275,7 @@ export class SolanaClient {
     ] as const);
     const signatureList = recent.value ?? [];
     const successfulSignatures = signatureList.filter(signature => !signature.err).slice(0, 8).map(value => value.signature);
-    const parsed = successfulSignatures.length > 0
-      ? await this.read('getTransaction (batch)', () => this.connection.getParsedTransactions(successfulSignatures, {
-        maxSupportedTransactionVersion: 0,
-        commitment: 'confirmed',
-      }))
-      : null;
+    const transactions = await this.readTransactions(successfulSignatures);
     const tokenSummary = new Map<string, WalletSummary['tokenAccounts'][number]>();
     for (const batch of tokenAccounts) {
       for (const { account } of batch.value?.value ?? []) {
@@ -272,13 +293,35 @@ export class SolanaClient {
     }
 
     const provenance = [balance.provenance, recent.provenance, ...tokenAccounts.map(item => item.provenance)];
-    if (parsed) provenance.push(parsed.provenance);
+    const swaps: RpcSwap[] = [];
+    let available = 0;
+    for (const read of transactions) {
+      let source = read.provenance;
+      for (const transaction of read.value ?? []) {
+        if (!transaction) continue;
+        try {
+          const swap = observeSwap(transaction, address);
+          if (swap) swaps.push(swap);
+          available++;
+        } catch {
+          source = { ...source, sourceMode: 'SNAPSHOT', status: 'invalid' };
+        }
+      }
+      provenance.push(source);
+    }
+    const notes = provenance.some(item => item.sourceMode === 'SNAPSHOT')
+      ? ['Solana RPC coverage is partial or unavailable. Missing balances are reported as unavailable.']
+      : [];
+    const missing = successfulSignatures.length - available;
+    if (missing) {
+      const unsupported = transactions.filter(item => item.provenance.status === 'unsupported').length;
+      notes.push(`Transaction details unavailable for ${missing} of ${successfulSignatures.length} recent successful signatures.`
+        + (unsupported ? ` ${unsupported} had an unsupported transaction version. Supported versions are legacy, v0 and v1.` : ''));
+    }
     return {
       sourceMode: provenance.every(item => item.sourceMode === 'LIVE_PUBLIC') ? 'LIVE_PUBLIC' : 'SNAPSHOT',
       provenance,
-      notes: provenance.some(item => item.sourceMode === 'SNAPSHOT')
-        ? ['Solana RPC coverage is partial or unavailable. Missing balances are reported as unavailable.']
-        : undefined,
+      notes: notes.length ? notes : undefined,
       data: {
         address,
         solBalance: balance.value === null ? null : balance.value / LAMPORTS_PER_SOL,
@@ -289,10 +332,7 @@ export class SolanaClient {
           blockTime: item.blockTime ?? null,
           failed: item.err !== null,
         })),
-        swaps: (parsed?.value ?? []).flatMap(transaction => {
-          const swap = transaction && observeSwap(transaction, address);
-          return swap ? [swap] : [];
-        }),
+        swaps,
       },
     };
   }
