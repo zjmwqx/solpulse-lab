@@ -316,6 +316,13 @@ export class CoinGeckoClient {
     });
     const archive = depleted.filter(pool => pool.address === DEPLETED_LIBRA_POOL || pool.status === 'dead');
     const active = [...curated, ...normalizePools(trending).slice(0, 10)];
+    // Search rankings can drop depleted markets entirely. Keep the recorded observation
+    // discoverable without replacing a current observation of the same pool.
+    if (![...active, ...archive].some(pool => pool.address === DEPLETED_LIBRA_POOL)) {
+      const recorded = await this.poolSearch({ ...scope, forceSnapshot: true }, LIBRA_MINT);
+      const libra = recorded.find(pool => pool.address === DEPLETED_LIBRA_POOL && pool.status === 'dead');
+      if (libra) archive.unshift(libra);
+    }
     const data = uniquePools([...active, ...archive]);
     return {
       data, sourceMode: active.length && active.every(pool => pool.sourceMode === this.configuredMode)
@@ -343,9 +350,9 @@ export class CoinGeckoClient {
   }
 
   async getPoolCandles(
-    poolAddress: string, timeframe: 'hour' | 'day', limit: number,
+    poolAddress: string, timeframe: 'hour' | 'day', limit: number, replayArchive = false,
   ): Promise<DataResult<{ pool: Pool | null; candles: Candle[] }>> {
-    const scope: RequestScope = { provenance: [] };
+    const scope: RequestScope = { provenance: [], forceSnapshot: replayArchive };
     const [history, pool] = await Promise.all([
       this.rawCandles(scope, poolAddress, timeframe, 'base', limit),
       this.poolDetails(scope, poolAddress),

@@ -5,17 +5,28 @@ const tokenAmount = new Intl.NumberFormat('en-US', { maximumSignificantDigits: 9
 const shortDate = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })
 const longDate = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'UTC', timeZoneName: 'short' })
 
-export const usd = (value: number | null | undefined) => value == null ? '—' : currency.format(value)
-export const compactUsd = (value: number | null | undefined) => value == null ? '—' : compactCurrency.format(value)
-export const number = (value: number | null | undefined) => value == null ? '—' : decimal.format(value)
+// Intl rounds half away from zero. Leave ties and all nonzero rounding to the formatter.
+const normalizeZero = (value: number) => Math.abs(value) < 0.005 ? 0 : value
+
+function signedDecimal(value: number, signed: boolean) {
+  const normalized = normalizeZero(value)
+  return `${signed && normalized > 0 ? '+' : ''}${decimal.format(normalized)}`
+}
+
+export const usd = (value: number | null | undefined) => value == null ? '—' : currency.format(normalizeZero(value))
+export const compactUsd = (value: number | null | undefined) => value == null ? '—' : compactCurrency.format(normalizeZero(value))
+export const number = (value: number | null | undefined) => value == null ? '—' : decimal.format(normalizeZero(value))
 export const units = (value: number | null) => value == null ? '—' : tokenAmount.format(value)
-export const pct = (value: number | null | undefined, signed = false) => value == null ? '—' : `${signed && value > 0 ? '+' : ''}${decimal.format(value === 0 ? 0 : value * 100)}%`
-export const bps = (value: number | null | undefined, signed = false) => value == null ? '—' : `${signed && value > 0 ? '+' : ''}${decimal.format(value)} bps`
+export const pct = (value: number | null | undefined, signed = false) => value == null ? '—' : `${signedDecimal(value * 100, signed)}%`
+export const bps = (value: number | null | undefined, signed = false) => value == null ? '—' : `${signedDecimal(value, signed)} bps`
 export const price = (value: number | null | undefined) => value == null ? '—' : new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumSignificantDigits: 6 }).format(value)
 export const date = (timestamp: number) => shortDate.format(timestamp * 1000)
 export const datetime = (timestamp: number) => longDate.format(timestamp * 1000)
 export const shortAddress = (address: string) => `${address.slice(0, 5)}…${address.slice(-5)}`
-export const tone = (value: number | null | undefined) => value == null || value === 0 ? '' : value > 0 ? 'positive' : 'negative'
+export function tone(value: number | null | undefined, unit: 'number' | 'percent' = 'number') {
+  if (value == null || normalizeZero(unit === 'percent' ? value * 100 : value) === 0) return ''
+  return value > 0 ? 'positive' : 'negative'
+}
 
 const base58Alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'
 

@@ -1,4 +1,4 @@
-import { AlertTriangle, ArrowUpRight, Database, GitBranch, LoaderCircle, X } from 'lucide-react'
+import { AlertTriangle, ArrowUpRight, ChevronDown, Database, GitBranch, Info, LoaderCircle, X } from 'lucide-react'
 import { useEffect, useRef, type ReactNode } from 'react'
 import { type Provenance, type ResponseInfo, type SourceMode } from './api'
 
@@ -37,7 +37,18 @@ export function Notice({ children, danger = false }: { children: ReactNode, dang
 
 export function DataNotes({ info }: { info: ResponseInfo }) {
   if (!info.notes?.length) return null
-  return <div className="source-notes">{info.notes.map((note) => <Notice key={note}>{note}</Notice>)}</div>
+  const snapshot = info.sourceMode === 'SNAPSHOT'
+  const degraded = info.notes.some(note => /offline|fallback|rate[ _-]?limit|error|failed/i.test(note))
+    || info.provenance.some(item => ['offline', 'rate_limited', 'error', 'invalid'].includes(item.status))
+  return <details className="notes-disclosure">
+    <summary>
+      <Info size={15} aria-hidden="true" />
+      <span>Methodology &amp; data notes ({info.notes.length})</span>
+      {(snapshot || degraded) && <span className="notes-status">{snapshot ? 'Snapshot' : 'Partial data'}</span>}
+      <ChevronDown size={15} className="notes-chevron" aria-hidden="true" />
+    </summary>
+    <ul>{info.notes.map((note, index) => <li key={index}>{note}</li>)}</ul>
+  </details>
 }
 
 export function EmptyState({ title, children, pending = false }: { title: string, children?: ReactNode, pending?: boolean }) {

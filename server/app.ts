@@ -34,6 +34,7 @@ const backtestRequest = z.object({
   targetVolatility: z.number().min(Number.EPSILON).max(5).optional(),
   timeframe: z.enum(['hour', 'day']).default('hour'),
   limit: z.number().int().min(3).max(1000).default(168),
+  replayArchive: z.boolean().optional(),
 });
 
 const lpRequest = z.object({
@@ -126,8 +127,8 @@ export function createApp(options: AppOptions = {}) {
   });
 
   app.post('/api/backtest', async (request, response) => {
-    const { poolAddress, timeframe, limit, ...config } = backtestRequest.parse(request.body);
-    const result = await market.getPoolCandles(poolAddress, timeframe, limit);
+    const { poolAddress, timeframe, limit, replayArchive, ...config } = backtestRequest.parse(request.body);
+    const result = await market.getPoolCandles(poolAddress, timeframe, limit, replayArchive);
     const { pool, candles } = result.data;
     if (!candles.length) {
       response.status(422).json(errorEnvelope('No OHLCV history is available for this pool and interval.',

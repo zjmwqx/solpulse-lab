@@ -16,6 +16,16 @@ type Timeframe = 'hour' | 'day'
 type BacktestResponse = BacktestResult & ResponseInfo & { pool: Pool | null, timeframe: Timeframe, assumptions: { feeBps: number, poolLiquidityUsd: number } }
 type Result = BacktestResponse & { poolLabel: string }
 
+const defaultSetup = {
+  strategy: 'momentum_breakout' as BacktestConfig['strategy'],
+  timeframe: 'day' as Timeframe,
+  capital: 10_000, orderSize: 500, fee: null as number | null, lookback: 5,
+  baseSlippage: 8, impact: 2_000, stopLoss: 8, targetVolatility: 40,
+  useArchiveDepth: false, archiveDepth: 5_000,
+}
+type Setup = typeof defaultSetup
+const ruggedSetup: Setup = { ...defaultSetup, timeframe: 'hour', lookback: 2, useArchiveDepth: true }
+
 const strategies = {
   momentum_breakout: 'Momentum Breakout',
   mean_reversion: 'Mean Reversion',
@@ -54,14 +64,16 @@ function BacktestChart({ result, drawdown = false }: { result: Result, drawdown?
 }
 
 function Results({ result }: { result: Result }) {
-  const { metrics, trades } = result
+  const { metrics, trades, equityCurve } = result
+  const spanDays = equityCurve.length > 1 ? (equityCurve[equityCurve.length - 1].timestamp - equityCurve[0].timestamp) / 86_400 : 0
+  const sample = spanDays > 0 ? `${number(spanDays)}d sample` : 'No elapsed time'
   return <>
     <div className="metrics metrics-backtest">
-      <Metric label="Total return" value={pct(metrics.totalReturn, true)} hint={`${usd(metrics.endingEquityUsd)} ending equity`} valueClass={tone(metrics.totalReturn)} />
-      <Metric label="CAGR" value={pct(metrics.cagr, true)} hint="Compounded annual rate" valueClass={tone(metrics.cagr)} />
-      <Metric label="Sharpe" value={number(metrics.sharpe)} hint="Annualized, zero risk-free" />
+      <Metric label="Total return" value={pct(metrics.totalReturn, true)} hint={`${usd(metrics.endingEquityUsd)} ending equity`} valueClass={tone(metrics.totalReturn, 'percent')} />
+      <Metric label="CAGR" value={pct(metrics.cagr, true)} hint={`Annual growth · ${sample}`} valueClass={tone(metrics.cagr, 'percent')} />
+      <Metric label="Sharpe" value={number(metrics.sharpe)} hint={`Annualized · ${sample}`} />
       <Metric label="Sortino" value={number(metrics.sortino)} hint="Annualized downside risk" />
-      <Metric label="Max drawdown" value={pct(-metrics.maxDrawdown)} hint="Peak-to-trough decline" valueClass={metrics.maxDrawdown ? 'negative' : ''} />
+      <Metric label="Max drawdown" value={pct(-metrics.maxDrawdown)} hint="Peak-to-trough decline" valueClass={tone(-metrics.maxDrawdown, 'percent')} />
       <Metric label="Win rate" value={pct(metrics.winRate)} hint={`${metrics.tradeCount} closed trades`} />
     </div>
     <DataNotes info={result} />
@@ -103,18 +115,12 @@ export function Backtester({ collection, collectionError, record }: {
 }) {
   const [address, setAddress] = useState('')
   const [showDead, setShowDead] = useState(false)
-  const [strategy, setStrategy] = useState<BacktestConfig['strategy']>('momentum_breakout')
-  const [timeframe, setTimeframe] = useState<Timeframe>('hour')
-  const [capital, setCapital] = useState(10_000)
-  const [orderSize, setOrderSize] = useState(500)
-  const [fee, setFee] = useState<number | null>(null)
-  const [lookback, setLookback] = useState(12)
-  const [baseSlippage, setBaseSlippage] = useState(8)
-  const [impact, setImpact] = useState(2_000)
-  const [stopLoss, setStopLoss] = useState(8)
-  const [targetVolatility, setTargetVolatility] = useState(40)
-  const [useArchiveDepth, setUseArchiveDepth] = useState(false)
-  const [archiveDepth, setArchiveDepth] = useState(5000)
+  const [setup, setSetup] = useState(defaultSetup)
+  const [previous, setPrevious] = useState<{ pool: Pool, setup: Setup }>()
+  const { strategy, timeframe, capital, orderSize, fee, lookback, baseSlippage, impact, stopLoss, targetVolatility, useArchiveDepth, archiveDepth } = setup
+  function update(changes: Partial<Setup>) {
+    setSetup(current => ({ ...current, ...changes }))
+  }
   const [result, setResult] = useState<Result>()
   const [error, setError] = useState('')
   const [pending, setPending] = useState(false)
@@ -123,51 +129,62 @@ export function Backtester({ collection, collectionError, record }: {
   const pools = collection?.pools.filter((pool) => showDead || pool.status !== 'dead') ?? []
   const selected = pools.find((pool) => pool.address === address) ?? pools[0]
   const selectedAddress = selected?.address
-  const selectedName = selected?.name
-  const selectedPoolFee = selected?.feeBps
   const selectedFee = fee ?? selected?.feeBps ?? 30
   const deadPool = selected?.status === 'dead'
-  const assumedDepth = deadPool && useArchiveDepth ? archiveDepth : undefined
+  const presetPool = deadPool
+    ? previous?.pool ?? collection?.pools.find(pool => pool.status === 'active')
+    : collection?.pools.find(pool => pool.status === 'dead')
 
-  const run = useCallback(async () => {
-    if (!selectedAddress) return
+  const run = useCallback(async (pool: Pool, settings: Setup) => {
     setPending(true)
     setError('')
     try {
       const response = await request<BacktestResponse>('/backtest', {
-        poolAddress: selectedAddress,
-        strategy,
-        timeframe,
-        initialCapitalUsd: capital,
-        orderSizeUsd: orderSize,
-        feeBps: fee ?? selectedPoolFee ?? undefined,
-        lookback,
-        baseSlippageBps: baseSlippage,
-        impactCoefficientBps: impact,
-        stopLossPct: stopLoss / 100,
-        targetVolatility: targetVolatility / 100,
-        poolLiquidityUsd: assumedDepth,
-        limit: timeframe === 'day' ? 90 : 168,
+        poolAddress: pool.address,
+        strategy: settings.strategy,
+        timeframe: settings.timeframe,
+        initialCapitalUsd: settings.capital,
+        orderSizeUsd: settings.orderSize,
+        feeBps: settings.fee ?? pool.feeBps ?? undefined,
+        lookback: settings.lookback,
+        baseSlippageBps: settings.baseSlippage,
+        impactCoefficientBps: settings.impact,
+        stopLossPct: settings.stopLoss / 100,
+        targetVolatility: settings.targetVolatility / 100,
+        poolLiquidityUsd: pool.status === 'dead' && settings.useArchiveDepth ? settings.archiveDepth : undefined,
+        replayArchive: pool.status === 'dead' && pool.sourceMode === 'SNAPSHOT' ? true : undefined,
+        limit: settings.timeframe === 'day' ? 90 : 168,
       })
-      setResult({ ...response, poolLabel: response.pool?.name ?? selectedName ?? selectedAddress })
+      setResult({ ...response, poolLabel: response.pool?.name ?? pool.name })
       record(response)
     } catch (error) {
       setError(requestError(error, record))
     } finally {
       setPending(false)
     }
-  }, [selectedAddress, selectedName, strategy, timeframe, capital, orderSize, fee, selectedPoolFee, lookback, baseSlippage, impact, stopLoss, targetVolatility, assumedDepth, record])
+  }, [record])
 
   useEffect(() => {
-    if (selectedAddress && !ranInitial.current) {
+    if (selected && !ranInitial.current) {
       ranInitial.current = true
-      void run()
+      void run(selected, setup)
     }
-  }, [selectedAddress, run])
+  }, [selected, setup, run])
+
+  function switchPreset() {
+    if (!presetPool || pending) return
+    if (selected && !deadPool) setPrevious({ pool: selected, setup })
+    const next = deadPool ? previous?.setup ?? defaultSetup : ruggedSetup
+    setResult(undefined)
+    setShowDead(!deadPool)
+    setAddress(presetPool.address)
+    setSetup(next)
+    void run(presetPool, next)
+  }
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    void run()
+    if (selected && !pending) void run(selected, setup)
   }
 
   return <div className="backtest-layout">
@@ -175,41 +192,48 @@ export function Backtester({ collection, collectionError, record }: {
       <PanelHeading title="Strategy setup" description="Define the pool, signal, and execution costs." />
       <form className="config-form" onSubmit={submit}>
         <label className="field"><span className="field-label">Liquidity pool</span>
-          <span className="select-wrap"><select value={selectedAddress ?? ''} onChange={(event) => { setAddress(event.target.value); setFee(null) }}>
+          <span className="select-wrap"><select value={selectedAddress ?? ''} onChange={(event) => { setAddress(event.target.value); update({ fee: null }) }}>
             {!pools.length && <option value="">{collectionError ? 'Pool catalog unavailable' : 'Loading Solana pools…'}</option>}
             {pools.map((pool) => <option value={pool.address} key={pool.address}>{pool.name} · {pool.dex}{pool.status === 'dead' ? ' · DEAD' : ''}</option>)}
           </select><ChevronsUpDown size={15} aria-hidden="true" /></span>
         </label>
-        {selected && <div className="pool-context"><span>Current depth <strong>{compactUsd(selected.liquidityUsd)}</strong></span><ModeBadge mode={selected.sourceMode} /></div>}
-        <label className="checkbox-field"><input type="checkbox" checked={showDead} onChange={(event) => { setShowDead(event.target.checked); setFee(null) }} /><span>Include dead / rugged pools</span></label>
+        {selected && <div className="pool-context"><span>{selected.sourceMode === 'SNAPSHOT' ? 'Recorded' : 'Current'} depth <strong>{compactUsd(selected.liquidityUsd)}</strong></span><ModeBadge mode={selected.sourceMode} /></div>}
+        <div className="pool-actions">
+          <label className="checkbox-field"><input type="checkbox" checked={showDead} onChange={(event) => { setShowDead(event.target.checked); update({ fee: null }) }} /><span>Include dead / rugged pools</span></label>
+          {presetPool && <button className="pool-preset" type="button" onClick={switchPreset} disabled={pending}>
+            {deadPool ? (presetPool.sourceMode === 'SNAPSHOT' ? 'Back to active pool' : 'Back to live pool') : 'Try rugged pool'}
+          </button>}
+        </div>
         {collectionError && <Notice danger>{collectionError}</Notice>}
         {deadPool && <>
           <Notice>Historical depth is missing before depletion. The final zero-depth stress scenario blocks fills.</Notice>
-          <label className="checkbox-field"><input type="checkbox" checked={useArchiveDepth} onChange={(event) => setUseArchiveDepth(event.target.checked)} /><span>Assume depth before depletion</span></label>
-          {useArchiveDepth && <Slider label="Assumed historical depth" value={archiveDepth} minimum={500} maximum={100_000} step={500} display={usd(archiveDepth)} onChange={setArchiveDepth} />}
+          <label className="checkbox-field"><input type="checkbox" checked={useArchiveDepth} onChange={(event) => update({ useArchiveDepth: event.target.checked })} /><span>Assume depth before depletion</span></label>
+          {useArchiveDepth && <Slider label="Assumed historical depth" value={archiveDepth} minimum={500} maximum={100_000} step={500} display={usd(archiveDepth)} onChange={archiveDepth => update({ archiveDepth })} />}
         </>}
         <hr />
         <label className="field"><span className="field-label">Strategy</span>
-          <span className="select-wrap"><select value={strategy} onChange={(event) => setStrategy(event.target.value as BacktestConfig['strategy'])}>
+          <span className="select-wrap"><select value={strategy} onChange={(event) => update({ strategy: event.target.value as BacktestConfig['strategy'] })}>
             {Object.entries(strategies).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
           </select><ChevronsUpDown size={15} aria-hidden="true" /></span>
           <small className="field-help">{strategyDescriptions[strategy]}</small>
         </label>
         <div className="field-row">
-          <label className="field"><span className="field-label">Capital (USD)</span><input type="number" min={25} max={10_000_000} step="any" required value={capital || ''} onChange={(event) => setCapital(event.target.valueAsNumber || 0)} /></label>
+          <label className="field"><span className="field-label">Capital (USD)</span><input type="number" min={25} max={10_000_000} step="any" required value={capital || ''} onChange={(event) => update({ capital: event.target.valueAsNumber || 0 })} /></label>
           <label className="field"><span className="field-label">Candles</span><span className="select-wrap">
-            <select value={timeframe} onChange={(event) => setTimeframe(event.target.value as Timeframe)}><option value="hour">Hourly</option><option value="day">Daily</option></select><ChevronsUpDown size={15} aria-hidden="true" />
+            <select value={timeframe} onChange={(event) => update({ timeframe: event.target.value as Timeframe })}><option value="hour">Hourly</option><option value="day">Daily</option></select><ChevronsUpDown size={15} aria-hidden="true" />
           </span></label>
         </div>
-        <Slider label="Trade size" value={orderSize} minimum={25} maximum={10_000} step={25} display={usd(orderSize)} onChange={setOrderSize} />
-        <Slider label="Pool fee" value={selectedFee} minimum={0} maximum={Math.max(100, selectedFee)} step={0.1} display={bps(selectedFee)} onChange={setFee} />
-        <Slider label="Lookback" value={lookback} minimum={2} maximum={60} step={1} display={`${lookback} bars`} onChange={setLookback} />
-        <Slider label="Depth impact coefficient" value={impact} minimum={0} maximum={10_000} step={100} display={bps(impact)} onChange={setImpact} />
+        <div className={deadPool ? 'backtest-sliders compact-sliders' : 'backtest-sliders'}>
+          <Slider label="Trade size" value={orderSize} minimum={25} maximum={10_000} step={25} display={usd(orderSize)} onChange={orderSize => update({ orderSize })} />
+          <Slider label="Pool fee" value={selectedFee} minimum={0} maximum={Math.max(100, selectedFee)} step={0.1} display={bps(selectedFee)} onChange={fee => update({ fee })} />
+          <Slider label="Lookback" value={lookback} minimum={2} maximum={60} step={1} display={`${lookback} bars`} onChange={lookback => update({ lookback })} />
+          <Slider label={deadPool ? 'Impact coeff.' : 'Depth impact coefficient'} value={impact} minimum={0} maximum={10_000} step={100} display={bps(impact)} onChange={impact => update({ impact })} />
+        </div>
         <details className="advanced-settings">
           <summary><CircleHelp size={15} aria-hidden="true" />Advanced risk settings</summary>
-          <Slider label="Base slippage" value={baseSlippage} minimum={0} maximum={100} step={1} display={bps(baseSlippage)} onChange={setBaseSlippage} />
-          <Slider label="Stop loss" value={stopLoss} minimum={1} maximum={70} step={1} display={pct(stopLoss / 100)} onChange={setStopLoss} />
-          {strategy === 'vol_target_trend' && <Slider label="Target volatility" value={targetVolatility} minimum={5} maximum={120} step={5} display={pct(targetVolatility / 100)} onChange={setTargetVolatility} />}
+          <Slider label="Base slippage" value={baseSlippage} minimum={0} maximum={100} step={1} display={bps(baseSlippage)} onChange={baseSlippage => update({ baseSlippage })} />
+          <Slider label="Stop loss" value={stopLoss} minimum={1} maximum={70} step={1} display={pct(stopLoss / 100)} onChange={stopLoss => update({ stopLoss })} />
+          {strategy === 'vol_target_trend' && <Slider label="Target volatility" value={targetVolatility} minimum={5} maximum={120} step={5} display={pct(targetVolatility / 100)} onChange={targetVolatility => update({ targetVolatility })} />}
           <p className="field-help">Impact bps = base slippage + coefficient × order size / pool depth.</p>
         </details>
         <button className="button button-primary" type="submit" disabled={pending || !selectedAddress}>
